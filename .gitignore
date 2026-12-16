@@ -1,4 +1,4 @@
-# secrets: never push them
+# Secrets
 .env
 .streamlit/secrets.toml
 
@@ -9,5 +9,8 @@ __pycache__/
 venv/
 .ipynb_checkpoints/
 
-# system
+# System
 .DS_Store
+
+# Temporary model copies
+model_*.pt

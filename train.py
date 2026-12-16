@@ -1,60 +1,71 @@
-"""Train the model and keep its best version in model.pt.    Run: python train.py"""
+"""Cross-validate, then save the final model in model.pt.    Run: python train.py"""
 import random
 import time
 
 import torch
+from PIL import Image
 from torch import nn
 from torch.utils.data import DataLoader, Subset
 from torchvision import transforms as T
 from torchvision.datasets import ImageFolder
+from torchvision.transforms import v2
 
-from model import CLASSES, build_model, eval_transform, save_model
+from model import CLASSES, build_model, eval_transform, predict, save_model
 
-# Your settings: change them, and write down what each change gives.
-MODEL = "mobilenet_v3_small"        # mobilenet_v3_small | resnet18 | efficientnet_b0
-EPOCHS = 5
+# Your settings: change ONE at a time, and write down what each change gives.
+MODEL = "efficientnet_b0"
+FOLDS = 5
+HEAD_EPOCHS = 5           # stage 1: only the new head learns
+FINE_EPOCHS = 20          # stage 2: the whole network learns
 BATCH_SIZE = 32
-LEARNING_RATE = 1e-3
+HEAD_LR = 1e-3
+BACKBONE_LR = 1e-4
+WEIGHT_DECAY = 0.05
+MIXUP = 0.0               # experiment: try 0.2
+ENSEMBLE = True           # True: model.pt = the 5 fold models. False: one model trained on all images
 DEVICE = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
 
-# TO_DO 5: data augmentation. With 100 images per class, this matters.
-#   For now, training images are not changed at all. Build your own T.Compose([...]) with random changes,
-#   and end it with the same ToTensor and Normalize as eval_transform (see model.py).
-train_transform = eval_transform
+train_transform = T.Compose([
+    T.RandomResizedCrop(224, scale=(0.6, 1.0)),
+    T.RandomHorizontalFlip(),
+    T.RandomVerticalFlip(0.2),
+    T.RandomRotation(15),
+    T.ColorJitter(brightness=0.3, contrast=0.3, saturation=0.2, hue=0.02),
+    T.ToTensor(),
+    T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+    T.RandomErasing(p=0.25, scale=(0.02, 0.15)),
+])
 
 
-def make_loaders(val_share=0.2, seed=2):
-    """Keep 20% of each class for validation: images the model never trains on.
-    That is only 100 images: a difference of 2 or 3 points between two trainings may be luck."""
-    train_set = ImageFolder("data/train", transform=train_transform)
-    val_set = ImageFolder("data/train", transform=eval_transform)
-    assert train_set.classes == CLASSES, "data/train must contain exactly the 5 class folders"
-    rng, train_ids, val_ids = random.Random(seed), [], []
+def make_folds(targets, k=FOLDS, seed=2):
+    """Split the image numbers into k groups with the same number of each class."""
+    rng, folds = random.Random(seed), [[] for _ in range(k)]
     for c in range(len(CLASSES)):
-        ids = [i for i, y in enumerate(train_set.targets) if y == c]
+        ids = [i for i, y in enumerate(targets) if y == c]
         rng.shuffle(ids)
-        n = int(len(ids) * val_share)
-        val_ids += ids[:n]
-        train_ids += ids[n:]
-    return (DataLoader(Subset(train_set, train_ids), BATCH_SIZE, shuffle=True),
-            DataLoader(Subset(val_set, val_ids), BATCH_SIZE))
+        for f in range(k):
+            folds[f] += ids[f::k]
+    return folds
 
 
-def train_one_epoch(model, loader, optimizer, loss_fn):
-    """One pass over the training images. Return the average loss."""
-    model.train()
-    total = 0.0
+def train_one_epoch(model, loader, optimizer, loss_fn, head=None, mix=None):
+    """One pass over the training images. Return the average loss.
+    head: if given, only this part is in training mode (the rest is frozen)."""
+    model.train(head is None)
+    if head is not None:
+        head.train()
+    total, count = 0.0, 0
     for images, labels in loader:
         images, labels = images.to(DEVICE), labels.to(DEVICE)
-
-        # TO_DO 3: one training step.
-        #   Reset the gradients, compute the outputs and the loss, backpropagate, update the weights.
-        loss = None
-        if loss is None:
-            raise NotImplementedError("TO_DO 3 in train.py: write the training step")
-
+        if mix is not None:
+            images, labels = mix(images, labels)
+        optimizer.zero_grad()
+        loss = loss_fn(model(images), labels)
+        loss.backward()
+        optimizer.step()
         total += loss.item() * len(images)
-    return total / len(loader.dataset)
+        count += len(images)
+    return total / count
 
 
 @torch.no_grad()
@@ -64,33 +75,74 @@ def evaluate(model, loader):
     correct = 0
     for images, labels in loader:
         images, labels = images.to(DEVICE), labels.to(DEVICE)
-
-        # TO_DO 4: add to `correct` the number of images whose highest output is the right class.
-        raise NotImplementedError("TO_DO 4 in train.py: count the correct predictions")
-
+        correct += (model(images).argmax(dim=1) == labels).sum().item()
     return correct / len(loader.dataset)
 
 
-def main():
-    torch.manual_seed(0)
-    train_loader, val_loader = make_loaders()
+def fit(train_ids, seed):
+    """Train one model on these images, in two stages."""
+    torch.manual_seed(seed)
+    data = ImageFolder("data/train", transform=train_transform)
+    loader = DataLoader(Subset(data, train_ids), BATCH_SIZE, shuffle=True, drop_last=True, num_workers=0)
     model = build_model(MODEL).to(DEVICE)
-    trainable = [p for p in model.parameters() if p.requires_grad]
-    print(f"{MODEL} on {DEVICE}: {sum(p.numel() for p in trainable):,} parameters to train")
-    optimizer = torch.optim.AdamW(trainable, lr=LEARNING_RATE)
-    loss_fn = nn.CrossEntropyLoss()
+    head = model.fc if MODEL == "resnet18" else model.classifier
+    head_ids = {id(p) for p in head.parameters()}
+    backbone = [p for p in model.parameters() if id(p) not in head_ids]
+    loss_fn = nn.CrossEntropyLoss(label_smoothing=0.1)
+    mix = v2.MixUp(alpha=MIXUP, num_classes=len(CLASSES)) if MIXUP else None
 
-    best = -1.0
-    for epoch in range(1, EPOCHS + 1):
+    for p in backbone:
+        p.requires_grad = False
+    optimizer = torch.optim.AdamW(head.parameters(), lr=HEAD_LR, weight_decay=WEIGHT_DECAY)
+    for epoch in range(1, HEAD_EPOCHS + 1):
         start = time.time()
-        loss = train_one_epoch(model, train_loader, optimizer, loss_fn)
-        accuracy = evaluate(model, val_loader)
-        kept = ""
-        if accuracy > best:
-            best, kept = accuracy, "  <- saved"
-            save_model(model, MODEL)
-        print(f"epoch {epoch}/{EPOCHS}  loss {loss:.3f}  validation accuracy {accuracy:.1%}  ({time.time() - start:.0f} s){kept}")
-    print(f"Best validation accuracy: {best:.1%}. Now try it: streamlit run app.py")
+        loss = train_one_epoch(model, loader, optimizer, loss_fn, head=head)
+        print(f"   head {epoch}/{HEAD_EPOCHS}  loss {loss:.3f}  ({time.time() - start:.0f} s)", flush=True)
+
+    for p in backbone:
+        p.requires_grad = True
+    optimizer = torch.optim.AdamW([{"params": backbone, "lr": BACKBONE_LR},
+                                   {"params": head.parameters(), "lr": HEAD_LR}], weight_decay=WEIGHT_DECAY)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, FINE_EPOCHS)
+    for epoch in range(1, FINE_EPOCHS + 1):
+        loss = train_one_epoch(model, loader, optimizer, loss_fn, mix=mix)
+        scheduler.step()
+        if epoch % 5 == 0:
+            print(f"   fine {epoch}/{FINE_EPOCHS}  loss {loss:.3f}", flush=True)
+    return model.eval()
+
+
+def main():
+    data = ImageFolder("data/train")
+    assert data.classes == CLASSES, "data/train must contain exactly the 5 class folders"
+    folds = make_folds(data.targets)
+    confusion = torch.zeros(len(CLASSES), len(CLASSES), dtype=torch.int)
+    models, scores = [], []
+
+    for f, val_ids in enumerate(folds):
+        start = time.time()
+        train_ids = [i for g, fold in enumerate(folds) if g != f for i in fold]
+        model = fit(train_ids, seed=f)
+        # We keep the LAST epoch: picking the best one on 100 images would flatter the score.
+        images = [Image.open(data.samples[i][0]).convert("RGB") for i in val_ids]
+        guesses = predict(model, images).argmax(dim=1).tolist()
+        for i, g in zip(val_ids, guesses):
+            confusion[data.targets[i], g] += 1
+        scores.append(sum(data.targets[i] == g for i, g in zip(val_ids, guesses)) / len(val_ids))
+        models.append(model.cpu())
+        print(f"fold {f + 1}/{FOLDS}  accuracy {scores[-1]:.1%}  ({time.time() - start:.0f} s)")
+
+    print(f"\nCross-validation accuracy: {sum(scores) / len(scores):.1%}")
+    print("Confusion matrix (row = true class, column = prediction):")
+    print(" " * 10 + "".join(f"{c[:6]:>8}" for c in CLASSES))
+    for c, row in zip(CLASSES, confusion.tolist()):
+        print(f"{c:10}" + "".join(f"{n:8}" for n in row))
+
+    if ENSEMBLE:
+        save_model(models, MODEL)
+    else:
+        save_model(fit(list(range(len(data))), seed=0), MODEL)
+    print("Saved model.pt")
 
 
 if __name__ == "__main__":
